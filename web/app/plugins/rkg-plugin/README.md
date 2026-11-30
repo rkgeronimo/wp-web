@@ -22,6 +22,12 @@ need no setup: no hooks, cron events or network calls happen without it.
   `max(10, 25% of the group)` members. The site admin email gets a message
   (at most every 12 hours). Errors reading the group are reported the same
   way.
+- Unsubscribes are respected. If a member the sync saw in the group later
+  leaves it (unsubscribe link or Google Groups page), they are marked as
+  unsubscribed on the website and not added again. Rejoining the group
+  clears the mark. A sync also stops if more than `max(5, 10% of members)`
+  would be marked at once, since that points to a problem with the group
+  rather than real unsubscribes.
 - Logs and the stored summary (option `rkg_mailing_list_last_sync`) contain
   counts only, never email addresses.
 
@@ -59,6 +65,7 @@ wp rkg mailing-list status --list   # also print the addresses
 wp rkg mailing-list sync --dry-run  # report only
 wp rkg mailing-list sync            # apply (needs GOOGLE_GROUP_SYNC_DRY_RUN=false)
 wp rkg mailing-list sync --force    # apply even if the safety brake stops it
+wp rkg mailing-list resubscribe <user-id|email>  # add an unsubscribed member again
 ```
 
 WP-Cron only runs when the site gets visits. On a quiet site, add a system
@@ -68,6 +75,9 @@ cron job that runs `wp cron event run --due-now` every 5–15 minutes.
 
 - Members are removed when their `member` (or `honorMember`) role is
   removed. Nothing removes the role automatically at year end.
-- Someone who leaves the group in Google is added back at the next sync.
-  Members who want fewer emails should set delivery to "No email" or
-  "Digest" instead.
+- Unsubscribe state is stored in user meta: `rkg_mailing_list_synced_email`
+  (address last seen in the group) and `rkg_mailing_list_unsubscribed`
+  (timestamp).
+- Removing a member by hand in Google counts as an unsubscribe too. To get
+  them back, use `resubscribe`.
+- An unsubscribe survives the member's role expiring and being renewed.

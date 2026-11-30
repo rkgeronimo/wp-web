@@ -105,6 +105,8 @@ class Command
         WP_CLI::log('  group members:   '.$plan['current']);
         WP_CLI::log('  would add:       '.count($plan['add']));
         WP_CLI::log('  would remove:    '.count($plan['remove']));
+        WP_CLI::log('  newly left:      '.count($plan['unsubscribe']));
+        WP_CLI::log('  unsubscribed:    '.count($plan['unsubscribed']));
 
         $reason = $sync->brakeReason($plan);
         if ('' !== $reason) {
@@ -112,13 +114,49 @@ class Command
         }
 
         if (!empty($assocArgs['list'])) {
-            foreach ($plan['add'] as $email) {
-                WP_CLI::log('+ '.$email);
-            }
-            foreach ($plan['remove'] as $email) {
-                WP_CLI::log('- '.$email);
+            $lines = array(
+                '+ ' => $plan['add'],
+                '- ' => $plan['remove'],
+                '! left the group: ' => $plan['unsubscribe'],
+                '~ unsubscribed: '   => $plan['unsubscribed'],
+            );
+            foreach ($lines as $prefix => $emails) {
+                foreach ($emails as $email) {
+                    WP_CLI::log($prefix.$email);
+                }
             }
         }
+    }
+
+    /**
+     * Let the sync add a member again after they unsubscribed.
+     *
+     * ## OPTIONS
+     *
+     * <user>
+     * : User ID or email.
+     *
+     * ## EXAMPLES
+     *
+     *     wp rkg mailing-list resubscribe 123
+     *
+     * @param array $args
+     * @param array $assocArgs
+     *
+     * @return void
+     */
+    public function resubscribe($args, $assocArgs)
+    {
+        $key  = trim((string) $args[0]);
+        $user = ctype_digit($key)
+            ? get_userdata((int) $key)
+            : get_user_by('email', $key);
+        if (!$user) {
+            WP_CLI::error('User not found.');
+        }
+
+        Sync::resubscribe($user->ID);
+        WP_CLI::success('They will be added to the group on the next sync.');
     }
 
     /**
@@ -151,6 +189,11 @@ class Command
         if ('' !== $result['message']) {
             WP_CLI::log('  message: '.$result['message']);
         }
+        $result += array(
+            'to_unsubscribe'   => 0,
+            'unsubscribed'     => 0,
+            'new_unsubscribes' => 0,
+        );
         WP_CLI::log(
             sprintf(
                 '  website members %d, group members %d, to add %d, '
@@ -162,6 +205,14 @@ class Command
                 $result['added'],
                 $result['removed'],
                 $result['errors']
+            )
+        );
+        WP_CLI::log(
+            sprintf(
+                '  unsubscribed %d (newly left %d, marked %d)',
+                $result['unsubscribed'],
+                $result['to_unsubscribe'],
+                $result['new_unsubscribes']
             )
         );
     }

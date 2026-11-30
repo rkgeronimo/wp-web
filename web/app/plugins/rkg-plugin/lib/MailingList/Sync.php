@@ -8,6 +8,12 @@ namespace RKGeronimo\MailingList;
  * are added, everyone else is removed, except group owners and managers,
  * nested groups and allowlisted addresses.
  *
+ * Unsubscribes are respected. The sync remembers (user meta) which address it
+ * saw in the group. If that member later disappears from the group while still
+ * having a synced role, they left on purpose: they are marked as unsubscribed
+ * and not added again. Joining the group again clears the mark, and so does
+ * `wp rkg mailing-list resubscribe`.
+ *
  * Logs and the stored summary contain counts only, never email addresses.
  *
  * @author morrigan <belma.dzi@gmail.com>
@@ -17,6 +23,8 @@ class Sync
     const OPTION          = 'rkg_mailing_list_last_sync';
     const LOCK            = 'rkg_mailing_list_lock';
     const ALERT_THROTTLE  = 'rkg_mailing_list_alert_sent';
+    const META_SYNCED     = 'rkg_mailing_list_synced_email';
+    const META_OPTED_OUT  = 'rkg_mailing_list_unsubscribed';
     const PROTECTED_ROLES = array('OWNER', 'MANAGER');
     const PROTECTED_TYPES = array('GROUP', 'CUSTOMER');
 
@@ -39,26 +47,63 @@ class Sync
     /**
      * Work out what would change, without changing anything.
      *
-     * @return array{desired: int, current: int, add: string[], remove: string[]}
+     * Address lists are keyed by user ID where a website user is involved.
+     *
+     * @return array{
+     *     desired: int,
+     *     current: int,
+     *     add: array<int, string>,
+     *     remove: string[],
+     *     unsubscribe: array<int, string>,
+     *     unsubscribed: array<int, string>,
+     *     rejoined: int[],
+     *     mark_synced: array<int, string>
+     * }
      */
     public function plan()
     {
-        $desired = $this->desiredEmails();
+        $users   = $this->desiredUsers();
         $current = $this->client()->listMembers();
+        $allowed = array_flip(Config::allowlist());
 
-        $desiredSet = array_flip($desired);
-        $allowed    = array_flip(Config::allowlist());
+        update_meta_cache('user', array_values($users));
 
-        $add = array();
-        foreach ($desired as $email) {
-            if (!isset($current[$email])) {
-                $add[] = $email;
+        $add          = array();
+        $unsubscribe  = array();
+        $unsubscribed = array();
+        $rejoined     = array();
+        $markSynced   = array();
+        foreach ($users as $email => $userId) {
+            $syncedEmail = (string) get_user_meta($userId, self::META_SYNCED, true);
+            $isOptedOut  = '' !== (string) get_user_meta(
+                $userId,
+                self::META_OPTED_OUT,
+                true
+            );
+
+            if (isset($current[$email])) {
+                if ($isOptedOut) {
+                    $rejoined[] = $userId;
+                }
+                if ($syncedEmail !== $email) {
+                    $markSynced[$userId] = $email;
+                }
+                continue;
+            }
+
+            if ($isOptedOut) {
+                $unsubscribed[$userId] = $email;
+            } elseif ($syncedEmail === $email) {
+                // Was in the group with this address and left.
+                $unsubscribe[$userId] = $email;
+            } else {
+                $add[$userId] = $email;
             }
         }
 
         $remove = array();
         foreach ($current as $email => $info) {
-            if (isset($desiredSet[$email])
+            if (isset($users[$email])
                 || isset($allowed[$email])
                 || in_array($info['role'], self::PROTECTED_ROLES, true)
                 || in_array($info['type'], self::PROTECTED_TYPES, true)
@@ -68,14 +113,20 @@ class Sync
             $remove[] = $email;
         }
 
-        sort($add);
+        asort($add);
         sort($remove);
+        asort($unsubscribe);
+        asort($unsubscribed);
 
         return array(
-            'desired' => count($desired),
-            'current' => count($current),
-            'add'     => $add,
-            'remove'  => $remove,
+            'desired'      => count($users),
+            'current'      => count($current),
+            'add'          => $add,
+            'remove'       => $remove,
+            'unsubscribe'  => $unsubscribe,
+            'unsubscribed' => $unsubscribed,
+            'rejoined'     => $rejoined,
+            'mark_synced'  => $markSynced,
         );
     }
 
@@ -103,6 +154,18 @@ class Sync
             );
         }
 
+        // Many members "leaving" at once points to a problem with the group
+        // (for example it was emptied or recreated), not real unsubscribes.
+        $limit = max(5, (int) ceil($plan['desired'] * 0.1));
+        if (count($plan['unsubscribe']) > $limit) {
+            return sprintf(
+                '%d members are missing from the group and would be marked as '
+                .'unsubscribed (limit %d).',
+                count($plan['unsubscribe']),
+                $limit
+            );
+        }
+
         return '';
     }
 
@@ -117,17 +180,20 @@ class Sync
     public function run($dryRun, $force = false)
     {
         $result = array(
-            'time'      => time(),
-            'dry_run'   => (bool) $dryRun,
-            'status'    => 'ok',
-            'message'   => '',
-            'desired'   => 0,
-            'current'   => 0,
-            'to_add'    => 0,
-            'to_remove' => 0,
-            'added'     => 0,
-            'removed'   => 0,
-            'errors'    => 0,
+            'time'             => time(),
+            'dry_run'          => (bool) $dryRun,
+            'status'           => 'ok',
+            'message'          => '',
+            'desired'          => 0,
+            'current'          => 0,
+            'to_add'           => 0,
+            'to_remove'        => 0,
+            'to_unsubscribe'   => 0,
+            'unsubscribed'     => 0,
+            'added'            => 0,
+            'removed'          => 0,
+            'new_unsubscribes' => 0,
+            'errors'           => 0,
         );
 
         if (get_transient(self::LOCK)) {
@@ -148,7 +214,8 @@ class Sync
         error_log(
             sprintf(
                 'RKG mailing list sync: status=%s dry_run=%s desired=%d '
-                .'current=%d to_add=%d to_remove=%d added=%d removed=%d '
+                .'current=%d to_add=%d to_remove=%d to_unsubscribe=%d '
+                .'unsubscribed=%d added=%d removed=%d new_unsubscribes=%d '
                 .'errors=%d',
                 $result['status'],
                 $result['dry_run'] ? 'yes' : 'no',
@@ -156,13 +223,31 @@ class Sync
                 $result['current'],
                 $result['to_add'],
                 $result['to_remove'],
+                $result['to_unsubscribe'],
+                $result['unsubscribed'],
                 $result['added'],
                 $result['removed'],
+                $result['new_unsubscribes'],
                 $result['errors']
             )
         );
 
         return $result;
+    }
+
+    /**
+     * Allow the sync to add a user again after they unsubscribed.
+     *
+     * @param int $userId
+     *
+     * @return void
+     */
+    public static function resubscribe($userId)
+    {
+        delete_user_meta($userId, self::META_OPTED_OUT);
+        // Without this the next sync would see them missing and mark them
+        // as unsubscribed again.
+        delete_user_meta($userId, self::META_SYNCED);
     }
 
     /**
@@ -203,10 +288,12 @@ class Sync
             return $result;
         }
 
-        $result['desired']   = $plan['desired'];
-        $result['current']   = $plan['current'];
-        $result['to_add']    = count($plan['add']);
-        $result['to_remove'] = count($plan['remove']);
+        $result['desired']        = $plan['desired'];
+        $result['current']        = $plan['current'];
+        $result['to_add']         = count($plan['add']);
+        $result['to_remove']      = count($plan['remove']);
+        $result['to_unsubscribe'] = count($plan['unsubscribe']);
+        $result['unsubscribed']   = count($plan['unsubscribed']);
 
         $reason = $force ? '' : $this->brakeReason($plan);
         if ('' !== $reason) {
@@ -225,11 +312,41 @@ class Sync
             return $result;
         }
 
-        foreach ($plan['add'] as $email) {
-            $this->apply('addMember', $email, 'added', $result);
+        return $this->applyPlan($plan, $result);
+    }
+
+    /**
+     * Apply a plan that passed the safety brake.
+     *
+     * @param array $plan
+     * @param array $result
+     *
+     * @return array
+     */
+    private function applyPlan($plan, $result)
+    {
+        foreach ($plan['mark_synced'] as $userId => $email) {
+            update_user_meta($userId, self::META_SYNCED, $email);
+        }
+        foreach ($plan['rejoined'] as $userId) {
+            delete_user_meta($userId, self::META_OPTED_OUT);
+        }
+        foreach ($plan['unsubscribe'] as $userId => $email) {
+            update_user_meta($userId, self::META_OPTED_OUT, time());
+            $result['new_unsubscribes']++;
+        }
+
+        foreach ($plan['add'] as $userId => $email) {
+            if ($this->apply('addMember', $email, 'added', $result)) {
+                update_user_meta($userId, self::META_SYNCED, $email);
+            }
         }
         foreach ($plan['remove'] as $email) {
-            $this->apply('removeMember', $email, 'removed', $result);
+            if ($this->apply('removeMember', $email, 'removed', $result)) {
+                // Removed because they lost the role. Forget the address, so
+                // being added back later is not mistaken for an unsubscribe.
+                delete_metadata('user', 0, self::META_SYNCED, $email, true);
+            }
         }
 
         if ($result['errors'] > 0) {
@@ -251,13 +368,15 @@ class Sync
      * @param string $counter Result key to increment on success.
      * @param array  $result
      *
-     * @return void
+     * @return bool Whether the change succeeded.
      */
     private function apply($method, $email, $counter, &$result)
     {
         try {
             $this->client()->$method($email);
             $result[$counter]++;
+
+            return true;
         } catch (\Throwable $e) {
             // The exception message can contain the address; log the code only.
             $result['errors']++;
@@ -269,32 +388,34 @@ class Sync
                     $e->getCode()
                 )
             );
+
+            return false;
         }
     }
 
     /**
-     * Lowercase, valid, unique emails of users with the synced roles.
+     * Users with the synced roles, as lowercase email => user ID.
      *
-     * @return string[]
+     * @return array<string, int>
      */
-    private function desiredEmails()
+    private function desiredUsers()
     {
-        $emails = get_users(
+        $users = get_users(
             array(
                 'role__in' => Config::roles(),
-                'fields'   => 'user_email',
+                'fields'   => array('ID', 'user_email'),
             )
         );
 
-        $clean = array();
-        foreach ($emails as $email) {
-            $email = strtolower(trim((string) $email));
+        $byEmail = array();
+        foreach ($users as $user) {
+            $email = strtolower(trim((string) $user->user_email));
             if ('' !== $email && is_email($email)) {
-                $clean[$email] = true;
+                $byEmail[$email] = (int) $user->ID;
             }
         }
 
-        return array_keys($clean);
+        return $byEmail;
     }
 
     /**
