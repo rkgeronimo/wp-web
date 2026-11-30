@@ -205,6 +205,7 @@ class RKGeronimo
             'Inventory',
             'Api\\EquipmentReservation',
             'Api\\Inventory',
+            'MailingList',
         );
         foreach ($components as $component) {
             $namespaceComponent = 'RKGeronimo\\'.$component;

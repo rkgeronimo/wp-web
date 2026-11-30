@@ -51,7 +51,8 @@
     "roots/wp-password-bcrypt": "1.1.0",
     "wpackagist-theme/twentytwentytwo": "^1.2",
     "timber/timber": "^2.5",
-    "koodimonni-language/hr": "*"
+    "koodimonni-language/hr": "*",
+    "google/apiclient": "^2.18"
   },
   "require-dev": {
     "squizlabs/php_codesniffer": "^3.13",
@@ -79,12 +80,14 @@
       "web/app/plugins/{$name}/": ["type:wordpress-plugin"],
       "web/app/themes/{$name}/": ["type:wordpress-theme"]
     },
-    "wordpress-install-dir": "web/wp"
+    "wordpress-install-dir": "web/wp",
+    "google/apiclient-services": ["Directory"]
   },
   "scripts": {
     "post-root-package-install": [
       "php -r \"copy('.env.example', '.env');\""
     ],
+    "pre-autoload-dump": "Google\\Task\\Composer::cleanup",
     "test": [
       "phpcs"
     ]
