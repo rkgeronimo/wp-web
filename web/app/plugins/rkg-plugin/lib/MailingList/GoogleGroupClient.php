@@ -93,9 +93,14 @@ class GoogleGroupClient
     /**
      * Add an address as a regular member. Already being a member is fine.
      *
+     * Google may store a different form of the address than the one given:
+     * Gmail ignores dots, and an alias resolves to the account's primary
+     * address. The stored form is returned so the sync can recognise the
+     * member later.
+     *
      * @param string $email
      *
-     * @return void
+     * @return string The address as the group stores it.
      */
     public function addMember($email)
     {
@@ -103,11 +108,22 @@ class GoogleGroupClient
         $member->setEmail($email);
         $member->setRole('MEMBER');
         try {
-            $this->service->members->insert($this->groupEmail, $member);
+            $created = $this->service->members->insert($this->groupEmail, $member);
+
+            return $this->storedAddress($created, $email);
         } catch (GoogleServiceException $e) {
             if (409 !== $e->getCode()) {
                 throw $e;
             }
+        }
+
+        // Already a member, possibly under another form of the address.
+        try {
+            $existing = $this->service->members->get($this->groupEmail, $email);
+
+            return $this->storedAddress($existing, $email);
+        } catch (GoogleServiceException $e) {
+            return strtolower($email);
         }
     }
 
@@ -127,5 +143,20 @@ class GoogleGroupClient
                 throw $e;
             }
         }
+    }
+
+    /**
+     * Lowercase address from an API member, or the requested one as fallback.
+     *
+     * @param Member|null $member
+     * @param string      $fallback
+     *
+     * @return string
+     */
+    private function storedAddress($member, $fallback)
+    {
+        $email = $member ? strtolower(trim((string) $member->getEmail())) : '';
+
+        return '' !== $email ? $email : strtolower($fallback);
     }
 }

@@ -24,6 +24,7 @@ class Sync
     const LOCK            = 'rkg_mailing_list_lock';
     const ALERT_THROTTLE  = 'rkg_mailing_list_alert_sent';
     const META_SYNCED     = 'rkg_mailing_list_synced_email';
+    const META_GROUP_ADDR = 'rkg_mailing_list_group_address';
     const META_OPTED_OUT  = 'rkg_mailing_list_unsubscribed';
     const PROTECTED_ROLES = array('OWNER', 'MANAGER');
     const PROTECTED_TYPES = array('GROUP', 'CUSTOMER');
@@ -32,6 +33,14 @@ class Sync
      * @var GoogleGroupClient|null
      */
     private $client;
+
+    /**
+     * Failed changes of the last run, with addresses. Kept in memory only so
+     * WP-CLI can show them; never logged or stored.
+     *
+     * @var array<int, array{action: string, email: string, error: string}>
+     */
+    private $failures = array();
 
     /**
      * Constructor.
@@ -57,14 +66,18 @@ class Sync
      *     unsubscribe: array<int, string>,
      *     unsubscribed: array<int, string>,
      *     rejoined: int[],
-     *     mark_synced: array<int, string>
+     *     mark_synced: array<int, array{0: string, 1: string}>
      * }
      */
     public function plan()
     {
         $users   = $this->desiredUsers();
         $current = $this->client()->listMembers();
-        $allowed = array_flip(Config::allowlist());
+
+        $currentByKey = array();
+        foreach (array_keys($current) as $address) {
+            $currentByKey[self::matchKey($address)] = $address;
+        }
 
         update_meta_cache('user', array_values($users));
 
@@ -73,6 +86,7 @@ class Sync
         $unsubscribed = array();
         $rejoined     = array();
         $markSynced   = array();
+        $claimed      = array();
         foreach ($users as $email => $userId) {
             $syncedEmail = (string) get_user_meta($userId, self::META_SYNCED, true);
             $isOptedOut  = '' !== (string) get_user_meta(
@@ -81,12 +95,25 @@ class Sync
                 true
             );
 
-            if (isset($current[$email])) {
+            $address = $this->findInGroup(
+                $userId,
+                $email,
+                $syncedEmail,
+                $current,
+                $currentByKey
+            );
+            if ('' !== $address) {
+                $claimed[$address] = true;
                 if ($isOptedOut) {
                     $rejoined[] = $userId;
                 }
-                if ($syncedEmail !== $email) {
-                    $markSynced[$userId] = $email;
+                $storedAddress = (string) get_user_meta(
+                    $userId,
+                    self::META_GROUP_ADDR,
+                    true
+                );
+                if ($syncedEmail !== $email || $storedAddress !== $address) {
+                    $markSynced[$userId] = array($email, $address);
                 }
                 continue;
             }
@@ -101,17 +128,7 @@ class Sync
             }
         }
 
-        $remove = array();
-        foreach ($current as $email => $info) {
-            if (isset($users[$email])
-                || isset($allowed[$email])
-                || in_array($info['role'], self::PROTECTED_ROLES, true)
-                || in_array($info['type'], self::PROTECTED_TYPES, true)
-            ) {
-                continue;
-            }
-            $remove[] = $email;
-        }
+        $remove = $this->removals($current, $claimed);
 
         asort($add);
         sort($remove);
@@ -128,6 +145,111 @@ class Sync
             'rejoined'     => $rejoined,
             'mark_synced'  => $markSynced,
         );
+    }
+
+    /**
+     * A form of an address that Google treats as the same mailbox. For Gmail,
+     * dots and anything after "+" in the name are ignored, and googlemail.com
+     * is gmail.com. Other addresses are only lowercased.
+     *
+     * @param string $email
+     *
+     * @return string
+     */
+    public static function matchKey($email)
+    {
+        $email = strtolower(trim((string) $email));
+        $at    = strrpos($email, '@');
+        if (false === $at) {
+            return $email;
+        }
+        $name   = substr($email, 0, $at);
+        $domain = substr($email, $at + 1);
+        if ('gmail.com' !== $domain && 'googlemail.com' !== $domain) {
+            return $email;
+        }
+        $plus = strpos($name, '+');
+        if (false !== $plus) {
+            $name = substr($name, 0, $plus);
+        }
+
+        return str_replace('.', '', $name).'@gmail.com';
+    }
+
+    /**
+     * Failed changes of the last run, including addresses, for WP-CLI output.
+     *
+     * @return array<int, array{action: string, email: string, error: string}>
+     */
+    public function failures()
+    {
+        return $this->failures;
+    }
+
+    /**
+     * The group address a user is subscribed under, or '' if not in the group.
+     *
+     * @param int    $userId
+     * @param string $email        Website address.
+     * @param string $syncedEmail  Website address when last seen in the group.
+     * @param array  $current      Group members keyed by address.
+     * @param array  $currentByKey Group addresses keyed by matchKey().
+     *
+     * @return string
+     */
+    private function findInGroup(
+        $userId,
+        $email,
+        $syncedEmail,
+        $current,
+        $currentByKey
+    ) {
+        if (isset($current[$email])) {
+            return $email;
+        }
+
+        // The address Google stored when we added them. Only valid while the
+        // website address is unchanged; after a change the old one must go.
+        if ($syncedEmail === $email) {
+            $stored = (string) get_user_meta($userId, self::META_GROUP_ADDR, true);
+            if ('' !== $stored && isset($current[$stored])) {
+                return $stored;
+            }
+        }
+
+        $key = self::matchKey($email);
+
+        return isset($currentByKey[$key]) ? $currentByKey[$key] : '';
+    }
+
+    /**
+     * Group addresses that no website user claims and that are not protected.
+     *
+     * @param array $current Group members keyed by address.
+     * @param array $claimed Addresses matched to website users, as keys.
+     *
+     * @return string[]
+     */
+    private function removals($current, $claimed)
+    {
+        $allowed = array();
+        foreach (Config::allowlist() as $address) {
+            $allowed[self::matchKey($address)] = true;
+        }
+
+        $remove = array();
+        foreach ($current as $email => $info) {
+            if (isset($claimed[$email])
+                || isset($allowed[self::matchKey($email)])
+                || in_array($info['role'], self::PROTECTED_ROLES, true)
+                || in_array($info['type'], self::PROTECTED_TYPES, true)
+            ) {
+                continue;
+            }
+            $remove[] = $email;
+        }
+
+        return $remove;
     }
 
     /**
@@ -248,6 +370,7 @@ class Sync
         // Without this the next sync would see them missing and mark them
         // as unsubscribed again.
         delete_user_meta($userId, self::META_SYNCED);
+        delete_user_meta($userId, self::META_GROUP_ADDR);
     }
 
     /**
@@ -325,8 +448,9 @@ class Sync
      */
     private function applyPlan($plan, $result)
     {
-        foreach ($plan['mark_synced'] as $userId => $email) {
-            update_user_meta($userId, self::META_SYNCED, $email);
+        foreach ($plan['mark_synced'] as $userId => $addresses) {
+            update_user_meta($userId, self::META_SYNCED, $addresses[0]);
+            update_user_meta($userId, self::META_GROUP_ADDR, $addresses[1]);
         }
         foreach ($plan['rejoined'] as $userId) {
             delete_user_meta($userId, self::META_OPTED_OUT);
@@ -337,15 +461,19 @@ class Sync
         }
 
         foreach ($plan['add'] as $userId => $email) {
-            if ($this->apply('addMember', $email, 'added', $result)) {
+            $stored = $this->apply('addMember', $email, 'added', $result);
+            if (false !== $stored) {
                 update_user_meta($userId, self::META_SYNCED, $email);
+                update_user_meta(
+                    $userId,
+                    self::META_GROUP_ADDR,
+                    is_string($stored) ? $stored : $email
+                );
             }
         }
         foreach ($plan['remove'] as $email) {
-            if ($this->apply('removeMember', $email, 'removed', $result)) {
-                // Removed because they lost the role. Forget the address, so
-                // being added back later is not mistaken for an unsubscribe.
-                delete_metadata('user', 0, self::META_SYNCED, $email, true);
+            if (false !== $this->apply('removeMember', $email, 'removed', $result)) {
+                $this->forgetAddress($email);
             }
         }
 
@@ -368,15 +496,16 @@ class Sync
      * @param string $counter Result key to increment on success.
      * @param array  $result
      *
-     * @return bool Whether the change succeeded.
+     * @return string|bool False on failure. On success the address returned by
+     *                     the client (adds), or true.
      */
     private function apply($method, $email, $counter, &$result)
     {
         try {
-            $this->client()->$method($email);
+            $value = $this->client()->$method($email);
             $result[$counter]++;
 
-            return true;
+            return is_string($value) && '' !== $value ? $value : true;
         } catch (\Throwable $e) {
             // The exception message can contain the address; log the code only.
             $result['errors']++;
@@ -388,9 +517,64 @@ class Sync
                     $e->getCode()
                 )
             );
+            $this->failures[] = array(
+                'action' => 'addMember' === $method ? 'add' : 'remove',
+                'email'  => $email,
+                'error'  => self::errorText($e),
+            );
 
             return false;
         }
+    }
+
+    /**
+     * A group address was removed because its user lost the role (or changed
+     * address). Forget it for that user, so being added back later is not
+     * mistaken for an unsubscribe.
+     *
+     * @param string $address
+     *
+     * @return void
+     */
+    private function forgetAddress($address)
+    {
+        $userIds = get_users(
+            array(
+                'meta_key'   => self::META_GROUP_ADDR,
+                'meta_value' => $address,
+                'fields'     => 'ID',
+            )
+        );
+        foreach ($userIds as $userId) {
+            delete_user_meta($userId, self::META_SYNCED);
+            delete_user_meta($userId, self::META_GROUP_ADDR);
+        }
+        // Users synced before the group address was recorded.
+        delete_metadata('user', 0, self::META_SYNCED, $address, true);
+    }
+
+    /**
+     * Short, readable reason from an exception, preferring Google's message.
+     *
+     * @param \Throwable $e
+     *
+     * @return string
+     */
+    private static function errorText($e)
+    {
+        $text = $e->getMessage();
+        if ($e instanceof \Google\Service\Exception) {
+            $errors = $e->getErrors();
+            if (!empty($errors[0]['message'])) {
+                $text = $errors[0]['message'];
+            }
+        }
+
+        return sprintf(
+            '%s (code %s)',
+            substr((string) $text, 0, 200),
+            $e->getCode()
+        );
     }
 
     /**

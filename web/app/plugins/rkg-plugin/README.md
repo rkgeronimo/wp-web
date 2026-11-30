@@ -63,7 +63,8 @@ Code: `lib/MailingList.php` and `lib/MailingList/`.
 wp rkg mailing-list status          # last sync and what would change now
 wp rkg mailing-list status --list   # also print the addresses
 wp rkg mailing-list sync --dry-run  # report only
-wp rkg mailing-list sync            # apply (needs GOOGLE_GROUP_SYNC_DRY_RUN=false)
+wp rkg mailing-list sync            # apply (needs GOOGLE_GROUP_SYNC_DRY_RUN=false);
+                                    # prints failed addresses and Google's reason
 wp rkg mailing-list sync --force    # apply even if the safety brake stops it
 wp rkg mailing-list resubscribe <user-id|email>  # add an unsubscribed member again
 ```
@@ -75,9 +76,16 @@ cron job that runs `wp cron event run --due-now` every 5–15 minutes.
 
 - Members are removed when their `member` (or `honorMember`) role is
   removed. Nothing removes the role automatically at year end.
-- Unsubscribe state is stored in user meta: `rkg_mailing_list_synced_email`
-  (address last seen in the group) and `rkg_mailing_list_unsubscribed`
-  (timestamp).
+- Google may store a member under a different form of their address: Gmail
+  ignores dots and `+tags` (`ana.horvat+x@gmail.com` is stored as
+  `anahorvat@gmail.com`), and an alias resolves to the account's primary
+  address. The sync records the stored form when it adds someone and treats
+  Gmail variants as the same address, so such members are not removed and
+  re-added on every run.
+- Sync state is stored in user meta: `rkg_mailing_list_synced_email`
+  (website address when last seen in the group),
+  `rkg_mailing_list_group_address` (the address as Google stores it) and
+  `rkg_mailing_list_unsubscribed` (timestamp).
 - Removing a member by hand in Google counts as an unsubscribe too. To get
   them back, use `resubscribe`.
 - An unsubscribe survives the member's role expiring and being renewed.

@@ -50,6 +50,16 @@ class Command
         $sync   = new Sync();
         $result = $sync->run($dryRun, !empty($assocArgs['force']));
         $this->printResult($result);
+        foreach ($sync->failures() as $failure) {
+            WP_CLI::log(
+                sprintf(
+                    '  failed to %s %s: %s',
+                    $failure['action'],
+                    $failure['email'],
+                    $failure['error']
+                )
+            );
+        }
 
         if (in_array($result['status'], array('error', 'aborted'), true)) {
             WP_CLI::error($result['message']);
