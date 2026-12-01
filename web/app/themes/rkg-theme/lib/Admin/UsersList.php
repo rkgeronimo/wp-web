@@ -211,17 +211,9 @@ class UsersList
      */
     public function paySubscriptionSave($redirectTo, $doaction, $userIds)
     {
-        global $wpdb;
-        $tableName = $wpdb->prefix."rkg_member_subscription";
         if ('payCurrent' === $doaction) {
             foreach ($userIds as $userId) {
-                $wpdb->replace(
-                    $tableName,
-                    array(
-                        'user'    => $userId,
-                        'year'    => date("Y"),
-                    )
-                );
+                $this->markPaid($userId, (int) date("Y"));
 
                 $user = new WP_User($userId);
                 $user->add_role('member');
@@ -264,13 +256,7 @@ class UsersList
             return $redirectTo;
         } elseif ('payCurrentNot' === $doaction) {
             foreach ($userIds as $userId) {
-                $wpdb->delete(
-                    $tableName,
-                    array(
-                        'user'    => $userId,
-                        'year'    => date("Y"),
-                    )
-                );
+                $this->markUnpaid($userId, (int) date("Y"));
 
                 $user = new WP_User($userId);
                 $user->remove_role('member');
@@ -285,13 +271,7 @@ class UsersList
             return $redirectTo;
         } elseif ('payNext' === $doaction) {
             foreach ($userIds as $userId) {
-                $wpdb->replace(
-                    $tableName,
-                    array(
-                        'user'    => $userId,
-                        'year'    => (date("Y")+1),
-                    )
-                );
+                $this->markPaid($userId, (int) date("Y") + 1);
             }
             $redirectTo = add_query_arg(
                 'bulk_users_processed',
@@ -302,13 +282,7 @@ class UsersList
             return $redirectTo;
         } elseif ('payNextNot' === $doaction) {
             foreach ($userIds as $userId) {
-                $wpdb->delete(
-                    $tableName,
-                    array(
-                        'user'    => $userId,
-                        'year'    => (date("Y")+1),
-                    )
-                );
+                $this->markUnpaid($userId, (int) date("Y") + 1);
             }
             $redirectTo = add_query_arg(
                 'bulk_users_processed',
@@ -335,7 +309,78 @@ class UsersList
     }
 
     /**
+     * markPaid
+     *
+     * Adds the membership fee row for the year and logs it, unless the
+     * user already has one.
+     *
+     * @param int $userId
+     * @param int $year
+     *
+     * @return void
+     */
+    private function markPaid($userId, $year)
+    {
+        global $wpdb;
+        $tableName = $wpdb->prefix."rkg_member_subscription";
+
+        $existing = $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT COUNT(*) FROM ".$tableName." WHERE user = %d AND year = %d",
+                $userId,
+                $year
+            )
+        );
+
+        $wpdb->replace(
+            $tableName,
+            array(
+                'user'    => $userId,
+                'year'    => $year,
+            )
+        );
+
+        if (!$existing) {
+            do_action('rkg_membership_log', $userId, 'subscription_paid', $year);
+        }
+    }
+
+    /**
+     * markUnpaid
+     *
+     * Deletes the membership fee rows for the year and logs it, if there
+     * were any.
+     *
+     * @param int $userId
+     * @param int $year
+     *
+     * @return void
+     */
+    private function markUnpaid($userId, $year)
+    {
+        global $wpdb;
+        $tableName = $wpdb->prefix."rkg_member_subscription";
+
+        $deleted = $wpdb->delete(
+            $tableName,
+            array(
+                'user'    => $userId,
+                'year'    => $year,
+            )
+        );
+
+        if ($deleted) {
+            do_action('rkg_membership_log', $userId, 'subscription_unpaid', $year);
+        }
+    }
+
+    /**
      * changeRoles
+     *
+     * Renders the add/revoke role controls above and below the users list.
+     * The submitted form is handled by changeRolesSave().
+     *
+     * @param string $which top or bottom
      *
      * @return void
      */
@@ -345,82 +390,112 @@ class UsersList
             return;
         }
 
-        global $wp_roles;
-
-        $context = Timber::context();
-        $context['which'] = $which;
-
-        if (!empty($context['request']->get['rkg_add_role_submit_'.$which])
-            && !empty($context['request']->get['rkg_add_role_'.$which])) {
-            foreach ($context['request']->get['users'] as $userId) {
-                $user = new WP_User($userId);
-                $user->add_role($context['request']->get['rkg_add_role_'.$which]);
-                // $user->remove_role('user');
-            }
-        }
-
-        if (!empty($context['request']->get['rkg_revoke_role_submit_'.$which])
-            && !empty($context['request']->get['rkg_add_role_'.$which])) {
-            foreach ($context['request']->get['users'] as $userId) {
-                $user = new WP_User($userId);
-                $user->remove_role($context['request']->get['rkg_add_role_'.$which]);
-            }
-        }
-
-        $context['roleEditList'] = $wp_roles->role_names;
-        unset($context['roleEditList']['honorMember']);
-        unset($context['roleEditList']['user']);
-        unset($context['roleEditList']['member']);
+        $context                 = Timber::context();
+        $context['which']        = $which;
+        $context['roleEditList'] = $this->assignableRoles();
         $templates               = array('userRolesEdit.twig');
         Timber::render($templates, $context);
     }
 
+    /**
+     * changeRolesSave
+     *
+     * Handles the add/revoke role controls. Runs on admin_init, which also
+     * fires for admin-ajax.php and admin-post.php requests from visitors
+     * who are not logged in, so the request is checked for the capability,
+     * the users list nonce and an allowed role before any role changes.
+     * Rejected requests are written to the membership log.
+     *
+     * @return void
+     *
+     * @SuppressWarnings(PHPMD.Superglobals)
+     */
     public function changeRolesSave()
     {
-        $context = Timber::context();
-        $url = get_admin_url();
-
-        if (!empty($context['request']->get['rkg_add_role_submit_top'])
-            && !empty($context['request']->get['rkg_add_role_top'])) {
-            foreach ($context['request']->get['users'] as $userId) {
-                $user = new WP_User($userId);
-                $user->add_role($context['request']->get['rkg_add_role_top']);
-                // $user->remove_role('user');
+        foreach (array('top', 'bottom') as $which) {
+            $role = isset($_GET['rkg_add_role_'.$which])
+                ? wp_unslash($_GET['rkg_add_role_'.$which])
+                : '';
+            if (!is_string($role) || $role === '') {
+                continue;
             }
-            header("Location: ".$url."users.php");
-            die();
+
+            if (!empty($_GET['rkg_add_role_submit_'.$which])) {
+                $this->applyRoleChange($role, true);
+            }
+            if (!empty($_GET['rkg_revoke_role_submit_'.$which])) {
+                $this->applyRoleChange($role, false);
+            }
+        }
+    }
+
+    /**
+     * applyRoleChange
+     *
+     * @param string $role
+     * @param bool   $add  true to add the role, false to revoke it
+     *
+     * @return void
+     *
+     * @SuppressWarnings(PHPMD.Superglobals)
+     */
+    private function applyRoleChange($role, $add)
+    {
+        $userIds = isset($_GET['users'])
+            ? array_filter(array_map('intval', (array) $_GET['users']))
+            : array();
+        $nonce   = isset($_GET['_wpnonce']) && is_string($_GET['_wpnonce'])
+            ? $_GET['_wpnonce']
+            : '';
+
+        if (!current_user_can('promote_users')
+            || !wp_verify_nonce($nonce, 'bulk-users')
+            || !array_key_exists($role, $this->assignableRoles())
+        ) {
+            $detail = ($add ? 'add:' : 'revoke:').$role;
+            foreach (array_slice($userIds ? $userIds : array(0), 0, 20) as $userId) {
+                do_action('rkg_membership_log', $userId, 'role_change_blocked', $detail);
+            }
+            wp_die('Nemaš ovlasti za promjenu uloga.', '', array('response' => 403));
         }
 
-        if (!empty($context['request']->get['rkg_revoke_role_submit_top'])
-            && !empty($context['request']->get['rkg_add_role_top'])) {
-            foreach ($context['request']->get['users'] as $userId) {
-                $user = new WP_User($userId);
-                $user->remove_role($context['request']->get['rkg_add_role_top']);
+        foreach ($userIds as $userId) {
+            if (!current_user_can('promote_user', $userId)) {
+                continue;
             }
-            header("Location: ".$url."users.php");
-            die();
+            $user = new WP_User($userId);
+            if ($add) {
+                $user->add_role($role);
+            } else {
+                $user->remove_role($role);
+            }
         }
 
-        if (!empty($context['request']->get['rkg_add_role_submit_bottom'])
-            && !empty($context['request']->get['rkg_add_role_bottom'])) {
-            foreach ($context['request']->get['users'] as $userId) {
-                $user = new WP_User($userId);
-                $user->add_role($context['request']->get['rkg_add_role_bottom']);
-                // $user->remove_role('user');
-            }
-            header("Location: ".$url."users.php");
-            die();
+        wp_safe_redirect(admin_url('users.php'));
+        exit;
+    }
+
+    /**
+     * Roles that can be added or revoked with the users list controls.
+     * Membership roles are changed with the membership bulk actions.
+     *
+     * @return array role => name
+     */
+    private function assignableRoles()
+    {
+        if (!function_exists('get_editable_roles')) {
+            include_once ABSPATH.'wp-admin/includes/user.php';
         }
 
-        if (!empty($context['request']->get['rkg_revoke_role_submit_bottom'])
-            && !empty($context['request']->get['rkg_add_role_bottom'])) {
-            foreach ($context['request']->get['users'] as $userId) {
-                $user = new WP_User($userId);
-                $user->remove_role($context['request']->get['rkg_add_role_bottom']);
-            }
-            header("Location: ".$url."users.php");
-            die();
+        $roles = array();
+        foreach (get_editable_roles() as $key => $details) {
+            $roles[$key] = $details['name'];
         }
+        unset($roles['honorMember']);
+        unset($roles['user']);
+        unset($roles['member']);
+
+        return $roles;
     }
 
     /**

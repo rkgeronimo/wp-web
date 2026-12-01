@@ -1,0 +1,72 @@
+{% block content %}
+<div class="wrap">
+    <h1 class="wp-heading-inline">Dnevnik članstva</h1>
+
+    {% if tableMissing %}
+        <div class="notice notice-error">
+            <p>Tablica dnevnika ne postoji. Pokreni <code>php database/migrate.php migrate</code>.</p>
+        </div>
+    {% endif %}
+
+    <h2>Promjene ({{ total }})</h2>
+    <form method="get">
+        <input type="hidden" name="page" value="rkg_membership_log">
+        <label>Korisnik ID <input type="number" name="user_id" min="1" value="{{ filters.user_id ?: '' }}" style="width:7em"></label>
+        <label>Izvršio ID <input type="number" name="actor_id" min="1" value="{{ filters.actor_id ?: '' }}" style="width:7em"></label>
+        <select name="event">
+            <option value="">Sve promjene</option>
+            {% for key, label in events %}
+                <option value="{{ key|e('html_attr') }}" {{ filters.event == key ? 'selected' }}>{{ label|e }}</option>
+            {% endfor %}
+        </select>
+        <input type="submit" class="button" value="Filtriraj">
+        <a class="button" href="{{ pageUrl|e('html_attr') }}">Poništi</a>
+    </form>
+
+    <table class="wp-list-table widefat striped" style="margin-top:1em">
+        <thead>
+            <tr>
+                <th>Vrijeme</th>
+                <th>Korisnik</th>
+                <th>Promjena</th>
+                <th>Uloga / pravo / godina</th>
+                <th>Izvršio</th>
+                <th>IP</th>
+                <th>Zahtjev</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for entry in entries %}
+                <tr>
+                    <td>{{ entry.date|e }}</td>
+                    <td>
+                        <a href="{{ (pageUrl ~ '&user_id=' ~ entry.user_id)|e('html_attr') }}">{{ (entry.user_name ?: 'ID ' ~ entry.user_id)|e }}</a>
+                        {% if entry.user_login %}<br><small>{{ entry.user_login|e }}</small>{% endif %}
+                    </td>
+                    <td>{{ entry.eventLabel|e }}</td>
+                    <td>{{ entry.detailLabel|e }}</td>
+                    <td>
+                        {% if entry.actor_id %}
+                            <a href="{{ (pageUrl ~ '&actor_id=' ~ entry.actor_id)|e('html_attr') }}">{{ (entry.actor_name ?: 'ID ' ~ entry.actor_id)|e }}</a>
+                        {% else %}
+                            <em>neprijavljen / sustav</em>
+                        {% endif %}
+                    </td>
+                    <td>{{ entry.ip|e }}</td>
+                    <td><small><code>{{ entry.source|e }}</code></small></td>
+                </tr>
+            {% else %}
+                <tr><td colspan="7">Nema zapisa.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    {% if totalPages > 1 %}
+        <p>
+            {% if prevUrl %}<a class="button" href="{{ prevUrl|e('html_attr') }}">&laquo; Novije</a>{% endif %}
+            Stranica {{ paged }} / {{ totalPages }}
+            {% if nextUrl %}<a class="button" href="{{ nextUrl|e('html_attr') }}">Starije &raquo;</a>{% endif %}
+        </p>
+    {% endif %}
+</div>
+{% endblock %}
